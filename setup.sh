@@ -16,13 +16,15 @@ else
     INDEX=(--index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple)
 fi
 mkdir -p "$(dirname "$VENV")"
-"$UV" venv --python 3.12 "$VENV"
+"$UV" venv --allow-existing --python 3.12 "$VENV"
 export UV_HTTP_TIMEOUT=600
 "$UV" pip install --python "$VENV/bin/python" "${INDEX[@]}" --index-strategy unsafe-best-match \
     "torch==2.8.0" "torchaudio==2.8.0" "torchvision==0.23.0" \
     "whisperx==3.8.6" "pyannote.audio==4.0.4" soundfile pandas numpy \
     fastapi uvicorn httpx pydantic pytest
 if [ "$VENV" != "$DIR/.venv" ] && [ ! -e "$DIR/.venv" ]; then ln -s "$VENV" "$DIR/.venv"; fi
+# a shell-wide HF_HUB_ENABLE_HF_TRANSFER=1 breaks downloads in this venv (no hf_transfer in it)
+unset HF_HUB_ENABLE_HF_TRANSFER
 if [ "${1:-}" = "--download" ]; then
     # the model STT_WHISPER_MODEL names (default small); a repo id or folder is left to WhisperX's first load
     W="${STT_WHISPER_MODEL:-small}"

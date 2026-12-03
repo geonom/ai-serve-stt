@@ -1,0 +1,25 @@
+# The plugin's tests on Linux and an Apple Silicon Mac for every push -- no GPU, no models, no network needed.
+name: tests
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.2   # exact version: setup-uv publishes no floating major tags since v8
+      - name: ffmpeg
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+          else brew install ffmpeg; fi
+      - name: tests (without torch / WhisperX)
+        run: |
+          uv venv --python 3.12 .ci
+          uv pip install --python .ci/bin/python fastapi uvicorn httpx pydantic numpy soundfile psutil python-multipart pytest
+          .ci/bin/python -m pytest -q tests

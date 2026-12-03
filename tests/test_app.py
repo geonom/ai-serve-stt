@@ -192,11 +192,11 @@ def moss(ctx, monkeypatch):
 def test_moss_diarized_transcript(moss):
     c, calls = moss
     r = c.post("/v1/transcribe", json={"audio_base64": wav_b64(10.0), "engine": "moss", "diarize": True,
-                                       "hotwords": ["Liruna"]})
+                                       "hotwords": ["Reader-App"]})
     assert r.status_code == 200, r.text
     d = r.json()
     assert d["engine"] == "moss" and d["transcript"] == "SPEAKER_00: Hallo\nSPEAKER_01: Servus"
-    assert "热词提示" in calls["worker"][0]["prompt"] and "Liruna" in calls["worker"][0]["prompt"]
+    assert "热词提示" in calls["worker"][0]["prompt"] and "Reader-App" in calls["worker"][0]["prompt"]
     assert calls["embed"] == [] and "speaker_embeddings" not in d
 
 

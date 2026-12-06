@@ -26,8 +26,10 @@ if [ "$VENV" != "$DIR/.venv" ] && [ ! -e "$DIR/.venv" ]; then ln -s "$VENV" "$DI
 # a shell-wide HF_HUB_ENABLE_HF_TRANSFER=1 breaks downloads in this venv (no hf_transfer in it)
 unset HF_HUB_ENABLE_HF_TRANSFER
 if [ "${1:-}" = "--download" ]; then
-    # the model STT_WHISPER_MODEL names (default small); a repo id or folder is left to WhisperX's first load
-    W="${STT_WHISPER_MODEL:-small}"
-    case "$W" in */*) ;; *) "$VENV/bin/python" -c "from huggingface_hub import snapshot_download as s; s('Systran/faster-whisper-$W')" ;; esac
+    # the model STT_WHISPER_MODEL names (default: large-v3-turbo with NVIDIA, else medium, as engine.py picks);
+    # a repo id or folder is left to WhisperX's first load; sizes go through faster-whisper's own name -> repo table
+    if [ -n "${STT_WHISPER_MODEL:-}" ]; then W="$STT_WHISPER_MODEL"
+    elif nvidia-smi -L >/dev/null 2>&1; then W=large-v3-turbo; else W=medium; fi
+    case "$W" in */*) ;; *) "$VENV/bin/python" -c "import sys; from faster_whisper.utils import download_model as d; d(sys.argv[1])" "$W" ;; esac
 fi
 echo "Done. stt-serve venv at $VENV"

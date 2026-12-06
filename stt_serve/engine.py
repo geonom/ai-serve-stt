@@ -44,7 +44,34 @@ NEMOTRON_DIARIZE_PYTHON_BIN = os.getenv("NEMOTRON_DIARIZE_PYTHON_BIN", os.path.j
 DIARIZE_MODEL = os.getenv("DIARIZE_MODEL", "")
 # WhisperX model: a size (tiny, base, small, medium, large-v3, turbo ...), a Hugging Face repo of a CTranslate2
 # conversion, or a local folder -- whatever whisperx.load_model takes. Was always "small" (until 2026-10-22).
-WHISPER_MODEL = os.getenv("STT_WHISPER_MODEL") or "small"
+
+
+def default_whisper_model(nvidia: bool) -> str:
+    """Without STT_WHISPER_MODEL: large-v3-turbo with an NVIDIA GPU (2026-12-06, eight German clips: medium dropped
+    most of one sentence and heard "Zitrone-Mohn" as "Zitronen"; large-v3 and turbo got it, turbo loads and runs
+    faster, ~3 GB), medium without one -- on a CPU or a Mac the large models are too slow, and small is too weak for
+    German (it heard "Zitronemone"; the owner's experience too)."""
+    return "large-v3-turbo" if nvidia else "medium"
+
+
+def _nvidia() -> bool:
+    import shutil
+    import subprocess
+    try:
+        return bool(shutil.which("nvidia-smi")) and subprocess.run(
+            ["nvidia-smi", "-L"], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+WHISPER_MODEL = os.getenv("STT_WHISPER_MODEL") or default_whisper_model(_nvidia())
+
+# a shell-wide HF_HUB_ENABLE_HF_TRANSFER=1 makes every first model download fail without the hf_transfer package
+# (setup.sh unsets it; the running service inherits it from whoever started it -- found 2026-12-06)
+try:
+    import hf_transfer  # noqa: F401
+except ImportError:
+    os.environ.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
 HF_TOKEN = os.getenv("HF_TOKEN", "")
 
 

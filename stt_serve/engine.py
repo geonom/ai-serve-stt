@@ -47,10 +47,11 @@ DIARIZE_MODEL = os.getenv("DIARIZE_MODEL", "")
 
 
 def default_whisper_model(nvidia: bool) -> str:
-    """Without STT_WHISPER_MODEL: large-v3-turbo with an NVIDIA GPU (2026-12-06, eight German clips: medium dropped
-    most of one sentence and heard "Zitrone-Mohn" as "Zitronen"; large-v3 and turbo got it, turbo loads and runs
-    faster, ~3 GB), medium without one -- on a CPU or a Mac the large models are too slow, and small is too weak for
-    German (it heard "Zitronemone"; the owner's experience too)."""
+    """Without STT_WHISPER_MODEL: large-v3-turbo with an NVIDIA GPU, medium without one -- on a CPU or a Mac the large
+    models are too slow, and small is too weak for German. Measured 2026-12-06 on ten German sentences one person
+    recorded (nine with noise), counted by content: turbo misheard no word, medium five ("Mondkuchen" for
+    "Mohnkuchen", a wrong batch number ...). A first test with synthetic speech had pointed the same way for a wrong
+    reason (its speech engine spoke German with an English reference voice)."""
     return "large-v3-turbo" if nvidia else "medium"
 
 

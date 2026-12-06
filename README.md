@@ -23,9 +23,11 @@ the Playground page that needs it, with the setup offer (`./ai-serve setup --off
 **Which Whisper:** `STT_WHISPER_MODEL` (a size such as `small`, `medium`, `large-v3`, `large-v3-turbo`, a Hugging
 Face repo of a CTranslate2 conversion, or a folder). Without it: `large-v3-turbo` with an NVIDIA GPU (~3 GB, 1.6 GB
 download), `medium` without one -- on a CPU or a Mac the large models are too slow, and `small` is too weak for
-German. In a test with eight German
-clips (synthetic speech) `medium` dropped most of one sentence and heard "Zitrone-Mohn" as "Zitronen"; `large-v3`
-and `large-v3-turbo` got the word, `large-v3` made the fewest mistakes overall, `large-v3-turbo` was the fastest.
+German. Ten German sentences spoken by one person, nine of them with background noise, counted by content (numbers
+by value, names that sound alike and spelling conventions not counted): `large-v3-turbo` misheard nothing,
+`large-v3` one (a batch number), `medium` five (e.g. "Mondkuchen" for "Mohnkuchen", a wrong batch number), `small`
+eleven.
+`large-v3-turbo` was also the fastest of the large ones.
 
 ## Status
 

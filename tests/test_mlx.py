@@ -6,6 +6,7 @@ Rules:
   one load; its result feeds the same path as WhisperX's (plain transcript, segments);
 - release / unload_all free it."""
 import importlib.util
+import platform
 import threading
 
 import pytest
@@ -18,6 +19,8 @@ needs_whisperx = pytest.mark.skipif(importlib.util.find_spec("whisperx") is None
                                     reason="needs whisperx + torch (stt-serve's setup.sh)")
 
 
+@pytest.mark.skipif(platform.system() == "Darwin" and platform.machine() == "arm64",
+                    reason="on an Apple Silicon Mac it is offered (GitHub's macOS runner is one)")
 def test_not_offered_on_this_linux_machine():
     assert engine.mlx_state() is None and engine.default_engine() == "whisperx"
     with TestClient(app_module.create_app()) as c:

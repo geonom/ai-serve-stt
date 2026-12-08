@@ -9,6 +9,11 @@ class State:
     whisperx_device: Optional[str] = None        # "cuda:<n>" or "cpu"
     whisperx_reservation: Optional[str] = None   # GPU reservation kept until the first transcription is done
     whisperx_last_used: float = 0.0              # reported to the GPU manager (least recently used goes first)
+    # engine "mlx-whisper" (Apple Silicon): the loaded repo (mlx_whisper keeps the model itself, ModelHolder)
+    mlx_model: Optional[str] = None
+    mlx_status: str = "idle"
+    mlx_keep_alive_task: Optional[Any] = None
+    mlx_last_used: float = 0.0
     # the workers' GPU reservations, kept until their first job is done
     nemotron_diarize_reservation: Optional[str] = None
     moss_transcribe_reservation: Optional[str] = None

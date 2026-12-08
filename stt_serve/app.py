@@ -20,6 +20,7 @@ from fastapi import Body, FastAPI, HTTPException
 from stt_serve.facts import status_facts
 from stt_serve.install import Installer, has_cuda as install_has_cuda
 from stt_serve import engine
+from stt_serve.loading import BOARD
 from stt_serve.state import state
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -37,6 +38,7 @@ def _moss_running() -> bool:
 
 def _busy() -> bool:
     return (state.whisperx_status in ("transcribing", "loading") or state.diarize_status in ("diarizing", "loading")
+            or state.mlx_status == "loading" or BOARD.active()
             or state.nemotron_diarize_status in ("diarizing", "loading", "starting")
             or state.moss_transcribe_status in ("transcribing", "loading", "starting"))
 
@@ -54,6 +56,7 @@ def create_app() -> FastAPI:
         engine._unload_nemotron_diarize()  # its own process -- don't orphan its VRAM
         engine._unload_moss_transcribe()
         engine._unload_whisperx()
+        engine._unload_mlx()
         engine._unload_diarize()
 
     app = FastAPI(title="stt-serve", lifespan=lifespan)
@@ -79,9 +82,11 @@ def create_app() -> FastAPI:
         """The processes holding models (plugin contract): this process for WhisperX/pyannote, the Nemotron and
         MOSS children for theirs."""
         out = []
-        if state.whisperx_model is not None or state.diarize_pipeline is not None or state.align_model is not None:
+        if state.whisperx_model is not None or state.diarize_pipeline is not None or state.align_model is not None \
+                or state.mlx_model is not None:
             out.append({"id": "stt-serve", "label": "WhisperX / diarization", "pid": os.getpid(), "loaded": True,
-                        "last_used": state.whisperx_last_used or None,   # the GPU manager unloads the least recent first
+                        # the GPU manager unloads the least recent first
+                        "last_used": max(state.whisperx_last_used, state.mlx_last_used) or None,
                         "busy": state.whisperx_status == "transcribing" or state.diarize_status == "diarizing"
                                 or bool(state.live_stt_sessions)})
         if _nemotron_running():
@@ -111,6 +116,14 @@ def create_app() -> FastAPI:
             "live_sessions": len(state.live_stt_sessions),
             "busy": _busy(),
         }
+        if engine.mlx_state() is not None:
+            view["mlx_whisper"] = {"loaded": state.mlx_model is not None, "status": state.mlx_status}
+        # plugin contract (2026-12-08): while a model downloads or loads -- in the background, so this keeps
+        # answering -- `loading` says what and how far, and `ready` is false; both settle when it is done
+        loading = BOARD.view()
+        view["ready"] = loading is None
+        if loading is not None:
+            view["loading"] = loading
         view["facts"] = status_facts(view)
         view["workers"] = _workers()
         return view
@@ -136,6 +149,7 @@ def create_app() -> FastAPI:
                 continue
             if t == "stt-serve":
                 engine._unload_whisperx()
+                engine._unload_mlx()
                 engine._unload_diarize()
             elif t == "nemotron":
                 engine._unload_nemotron_diarize()
@@ -152,6 +166,9 @@ def create_app() -> FastAPI:
         if state.whisperx_model is not None:
             engine._unload_whisperx()
             done.append("whisperx")
+        if state.mlx_model is not None:
+            engine._unload_mlx()
+            done.append("mlx-whisper")
         if state.diarize_pipeline is not None or state.align_model is not None:
             engine._unload_diarize()
             done.append("diarization")

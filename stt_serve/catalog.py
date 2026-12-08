@@ -5,13 +5,26 @@ Each engine lists its options as plain form fields -- `name` is an STTTranscribe
 one of bool | choice | int | language | list, `show_if` = only relevant while other fields have these
 values. A client renders these without knowing the engine; a new engine or option only changes this
 file (tests: tests/test_catalog.py)."""
-from typing import Any, Dict, Iterable
+from typing import Any, Dict, Iterable, Optional
 
 _LANGUAGE = {"name": "language", "type": "language", "label": "Language",
              "help": "Empty = detect automatically. If you know it, give it: that's more reliable."}
 
 
-def engine_catalog(*, nemotron_ready: bool, moss_ready: bool, loaded: Iterable[str]) -> Dict[str, Any]:
+def mlx_platform(system: str, machine: str) -> bool:
+    """mlx-whisper runs on Apple's GPU through MLX: macOS on Apple Silicon only (sys.platform, platform.machine();
+    Python under Rosetta says x86_64 and gets WhisperX)."""
+    return system.lower() == "darwin" and machine.lower() == "arm64"
+
+
+def default_engine(mlx: Optional[bool]) -> str:
+    """mlx-whisper where it runs and is installed (on a Mac much faster than WhisperX on the CPU), else WhisperX."""
+    return "mlx-whisper" if mlx else "whisperx"
+
+
+def engine_catalog(*, nemotron_ready: bool, moss_ready: bool, loaded: Iterable[str],
+                   mlx: Optional[bool] = None) -> Dict[str, Any]:
+    """mlx: None = not this platform (not listed), False = Apple Silicon but not installed, True = ready."""
     loaded = set(loaded)
     whisperx = {
         "id": "whisperx", "label": "WhisperX",
@@ -41,4 +54,19 @@ def engine_catalog(*, nemotron_ready: bool, moss_ready: bool, loaded: Iterable[s
              "max_length": 40, "help": "One term per line; the model writes them like that."},
         ],
     }
-    return {"engines": [whisperx, moss], "default_engine": "whisperx"}
+    engines = [whisperx, moss]
+    if mlx is not None:
+        engines.insert(0, {
+            "id": "mlx-whisper", "label": "Whisper (MLX, Apple Silicon)",
+            "description": "Whisper large-v3-turbo on the Mac's GPU; speaker separation with pyannote."
+                           + ("" if mlx else " Not installed -- run setup.sh again on this Mac."),
+            "available": bool(mlx), "loaded": "mlx-whisper" in loaded,
+            "outputs": ["text", "segments", "words", "speakers"],
+            "fields": [
+                _LANGUAGE,
+                {"name": "diarize", "type": "bool", "label": "Separate speakers", "default": False},
+                {"name": "num_speakers", "type": "int", "label": "Number of speakers (if known)", "min": 1, "max": 20,
+                 "show_if": {"diarize": True}},
+            ],
+        })
+    return {"engines": engines, "default_engine": default_engine(mlx)}

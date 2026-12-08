@@ -6,6 +6,7 @@ audio only as base64 (no paths), the Strata guard is asked of the gateway
 transcript is returned for the caller to store. Rules: domain.py."""
 import asyncio
 import base64
+import importlib
 import logging
 import os
 import socket
@@ -20,7 +21,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 from fastapi import APIRouter, HTTPException
 
-from stt_serve import coordination
+from stt_serve import coordination, loading
 from stt_serve.coordination import preflight, preflight_sync, release_sync, reserve_sync, whisper_need_mb
 from stt_serve.domain import (RELIABLE_EMBEDDING_MIN_SECONDS, apply_speaker_matches, embedding_windows, match_known_speakers,
                               mean_speaker_embeddings, rms_trailing_silence_s, speaker_turns)
@@ -32,6 +33,7 @@ from stt_serve.models import (
     LiveSTTStopRequest,
     STTTranscribeRequest,
 )
+from stt_serve.loading import BOARD
 from stt_serve.state import state
 
 logger = logging.getLogger("stt-serve")
@@ -73,6 +75,20 @@ try:
     import hf_transfer  # noqa: F401
 except ImportError:
     os.environ.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
+loading.prefer_measurable_downloads()   # download progress visible in the cache (see there)
+
+
+def quiet_torchcodec_warning() -> None:
+    """pyannote.audio 4 warns at import when torchcodec can't load FFmpeg's libraries ("torchcodec is not installed
+    correctly ... libavutil.56.dylib" on the owner's Mac, 2026-12-08: torchcodec 0.7 looks for FFmpeg 4-7, Homebrew
+    ships 8). Harmless here: pyannote needs torchcodec only to decode files itself, and stt-serve never gives it a
+    file -- whisperx decodes with the ffmpeg program and hands pyannote (diarization, its VAD, the embedding model
+    for MOSS) an in-memory {"waveform", "sample_rate"} or a tensor. So that one warning is not shown."""
+    import warnings
+    warnings.filterwarnings("ignore", message=r"\s*torchcodec is not installed correctly", category=UserWarning)
+
+
+quiet_torchcodec_warning()
 HF_TOKEN = os.getenv("HF_TOKEN", "")
 
 
@@ -553,6 +569,7 @@ def _gpu_possible() -> bool:
 
 def _load_model(name: str, device: str, device_index: int, compute_type: str):
     """whisperx.load_model on one device. Its VAD model loads on torch's current CUDA device, so that is set too."""
+    quiet_torchcodec_warning()   # again: a test harness's catch_warnings may have reset the filters since import
     import whisperx
     if device == "cuda":
         import torch
@@ -564,12 +581,42 @@ def _whisper_purpose() -> str:
     return f"stt:whisperx:{os.path.basename(WHISPER_MODEL.rstrip('/'))}"
 
 
+def _whisper_download(name: str) -> None:
+    """The model into the Hugging Face cache before it loads (faster_whisper's own download, progress bar off -- the
+    status measures the cache instead). A local folder needs nothing; a failure is left to the load, which then
+    reports it (or finds the cache offline)."""
+    if os.path.isdir(name):
+        return
+    try:
+        from faster_whisper.utils import download_model
+        download_model(name)
+    except Exception as e:
+        logger.warning(f"WhisperX: fetching {name} failed ({e}) -- the load tries itself")
+
+
+def _on_device(device: str, fn):
+    """fn on the worker thread of that device (directly when already there) -- see _device_executor."""
+    if getattr(_thread_device, "device", None) == device:
+        return fn()
+    return _device_executor(device).submit(fn).result()
+
+
+_WHISPER_LOAD_LOCK = threading.Lock()   # one load at a time: concurrent requests wait for it, never start a second
+
+
 def _ensure_whisperx_loaded(cpu_only: bool = False):
-    """Have state.whisperx_model resident. Shared by the one-shot transcribe_stt() and the live sessions.
+    """Have state.whisperx_model resident. Shared by the one-shot transcribe_stt() and the live sessions. Blocking
+    (download + load): callers on the event loop run it with asyncio.to_thread, so the status keeps answering
+    (tests/test_background_load.py); while it loads, loading.BOARD says what and how far.
     Robust against a full GPU (tests/test_gpu_robust.py): the GPU manager picks the GPU and reserves what this
     model size needs; its reservation is kept (state.whisperx_reservation) until _whisper_transcribe() has finished
     the first transcription. A no from the manager, or a failed CUDA load, -> the CPU. A model on the CPU moves to a
     GPU as soon as the manager has room again."""
+    with _WHISPER_LOAD_LOCK:
+        _ensure_whisperx_loaded_locked(cpu_only)
+
+
+def _ensure_whisperx_loaded_locked(cpu_only: bool):
     if state.whisperx_model is not None:
         if state.whisperx_device != "cpu" or cpu_only or not _gpu_possible():
             return
@@ -588,31 +635,161 @@ def _ensure_whisperx_loaded(cpu_only: bool = False):
                 logger.warning(f"WhisperX: no room on the GPUs ({e.detail}) -- loading on the CPU")
                 cpu_only = True
     state.whisperx_status = "loading"
-    try:
-        if not cpu_only and _gpu_possible():
-            gpu = grant.gpu if grant and grant.gpu is not None else 0
-            logger.info(f"Lazy loading WhisperX model ({WHISPER_MODEL}) onto cuda:{gpu} (float16)...")
+    repo = loading.faster_whisper_repo(WHISPER_MODEL)
+    cache = loading.repo_cache_dir(loading.hub_cache_dir(), repo) if repo else None
+    with BOARD.tracking("whisperx", f"WhisperX {os.path.basename(WHISPER_MODEL.rstrip('/'))}", cache_dir=cache,
+                        message="Preparing"):
+        try:
+            if repo:
+                total = loading.repo_total_bytes(repo, loading.FW_PATTERNS)
+                have = loading.dir_bytes(cache)
+                BOARD.update("whisperx", total_bytes=total,
+                             message=f"Downloading {repo}" if total is None or have < total else f"Checking {repo}")
+                _whisper_download(WHISPER_MODEL)
+            if not cpu_only and _gpu_possible():
+                gpu = grant.gpu if grant and grant.gpu is not None else 0
+                logger.info(f"Lazy loading WhisperX model ({WHISPER_MODEL}) onto cuda:{gpu} (float16)...")
+                BOARD.update("whisperx", message=f"Loading into memory (cuda:{gpu}, float16)")
+                try:
+                    state.whisperx_model = _on_device(f"cuda:{gpu}", lambda: _load_model(WHISPER_MODEL, "cuda", gpu, "float16"))
+                    state.whisperx_device = f"cuda:{gpu}"
+                    state.whisperx_reservation = grant.rid if grant else None
+                except Exception as cuda_err:
+                    logger.warning(f"WhisperX CUDA load failed, falling back to CPU: {cuda_err}")
+                    release_sync(grant.rid if grant else None)
+                    _release_cuda_memory()
+                    cpu_only = True
+            if state.whisperx_model is None:
+                logger.info(f"Lazy loading WhisperX model ({WHISPER_MODEL}) onto cpu (int8)...")
+                BOARD.update("whisperx", message="Loading into memory (cpu, int8)")
+                state.whisperx_model = _on_device("cpu", lambda: _load_model(WHISPER_MODEL, "cpu", 0, "int8"))
+                state.whisperx_device = "cpu"
+            logger.info(f"WhisperX model loaded ({state.whisperx_device}).")
+            state.whisperx_status = "idle"
+        except Exception as e:
+            state.whisperx_status = "error"
+            release_sync(state.whisperx_reservation)
+            state.whisperx_reservation = None
+            logger.error(f"Failed to load WhisperX: {e}")
+            raise HTTPException(status_code=500, detail=f"Failed to load model: {e}")
+
+
+# ---------------------------------------------------------------- engine "mlx-whisper" (Apple Silicon only)
+# Whisper through MLX on the Mac's GPU (WhisperX runs there on the CPU in int8: ctranslate2 has no Metal backend).
+# Same shape as WhisperX: loads in the background (loading.BOARD), one load at a time, keep-alive, unload; its result
+# feeds the same alignment/diarization path. NOT YET RUN ON A MAC (2026-12-08) -- only tested with fakes on Linux.
+MLX_WHISPER_MODEL = os.getenv("STT_MLX_WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
+_MLX_LOAD_LOCK = threading.Lock()
+
+
+def mlx_state() -> Optional[bool]:
+    """None = not Apple Silicon, False = Apple Silicon without mlx-whisper installed, True = ready (catalog's `mlx`)."""
+    import importlib.util
+    import platform
+    from stt_serve.catalog import mlx_platform
+    if not mlx_platform(sys.platform, platform.machine()):
+        return None
+    return importlib.util.find_spec("mlx_whisper") is not None
+
+
+def default_engine() -> str:
+    from stt_serve.catalog import default_engine as pick
+    return pick(mlx_state())
+
+
+def _mlx_load(repo: str) -> None:
+    """Download (HF cache) and load into mlx_whisper's own model holder, which its transcribe() then uses."""
+    import mlx.core as mx
+    from mlx_whisper.transcribe import ModelHolder
+    if not os.path.isdir(repo):
+        from huggingface_hub import snapshot_download
+        snapshot_download(repo_id=repo)
+    BOARD.update("mlx-whisper", message="Loading into memory (Metal, float16)")
+    ModelHolder.get_model(repo, mx.float16)
+
+
+def _mlx_run(audio, language: Optional[str], repo: str) -> Dict[str, Any]:
+    import mlx_whisper
+    return mlx_whisper.transcribe(audio, path_or_hf_repo=repo, language=language, task="transcribe")
+
+
+def _ensure_mlx_loaded() -> None:
+    """Blocking (callers on the event loop use asyncio.to_thread). MLX work stays on one thread of its own."""
+    with _MLX_LOAD_LOCK:
+        if state.mlx_model == MLX_WHISPER_MODEL:
+            return
+        repo = MLX_WHISPER_MODEL
+        local = os.path.isdir(repo)
+        cache = None if local else loading.repo_cache_dir(loading.hub_cache_dir(), repo)
+        state.mlx_status = "loading"
+        with BOARD.tracking("mlx-whisper", f"Whisper (MLX) {os.path.basename(repo.rstrip('/'))}", cache_dir=cache,
+                            message="Preparing"):
             try:
-                state.whisperx_model = _load_model(WHISPER_MODEL, "cuda", gpu, "float16")
-                state.whisperx_device = f"cuda:{gpu}"
-                state.whisperx_reservation = grant.rid if grant else None
-            except Exception as cuda_err:
-                logger.warning(f"WhisperX CUDA load failed, falling back to CPU: {cuda_err}")
-                release_sync(grant.rid if grant else None)
-                _release_cuda_memory()
-                cpu_only = True
-        if state.whisperx_model is None:
-            logger.info(f"Lazy loading WhisperX model ({WHISPER_MODEL}) onto cpu (int8)...")
-            state.whisperx_model = _load_model(WHISPER_MODEL, "cpu", 0, "int8")
-            state.whisperx_device = "cpu"
-        logger.info(f"WhisperX model loaded ({state.whisperx_device}).")
-        state.whisperx_status = "idle"
-    except Exception as e:
-        state.whisperx_status = "error"
-        release_sync(state.whisperx_reservation)
-        state.whisperx_reservation = None
-        logger.error(f"Failed to load WhisperX: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to load model: {e}")
+                if not local:
+                    BOARD.update("mlx-whisper", total_bytes=loading.repo_total_bytes(repo),
+                                 message=f"Downloading or checking {repo}")
+                logger.info(f"Loading mlx-whisper ({repo})...")
+                _on_device("mlx", lambda: _mlx_load(repo))
+                state.mlx_model = repo
+                state.mlx_status = "idle"
+                logger.info("mlx-whisper loaded.")
+            except Exception as e:
+                state.mlx_status = "error"
+                logger.error(f"Failed to load mlx-whisper: {e}")
+                raise HTTPException(status_code=500, detail=f"Failed to load model: {e}")
+
+
+def _mlx_transcribe(audio, language: Optional[str]) -> Dict[str, Any]:
+    """The mlx counterpart of _whisper_transcribe(): {"segments": [{start, end, text}], "language"}."""
+    state.mlx_last_used = time.time()
+    try:
+        out = _on_device("mlx", lambda: _mlx_run(audio, language, state.mlx_model or MLX_WHISPER_MODEL))
+    finally:
+        state.mlx_last_used = time.time()
+    return {"segments": [{"start": s.get("start"), "end": s.get("end"), "text": s.get("text", "")}
+                         for s in out.get("segments") or []],
+            "language": out.get("language") or language}
+
+
+def _unload_mlx() -> None:
+    if state.mlx_keep_alive_task:
+        state.mlx_keep_alive_task.cancel()
+        state.mlx_keep_alive_task = None
+    if state.mlx_model is None:
+        return
+    state.mlx_model = None
+    state.mlx_status = "idle"
+    holder = sys.modules.get("mlx_whisper.transcribe")
+    if holder is not None:
+        holder.ModelHolder.model = None
+        holder.ModelHolder.model_path = None
+    import gc
+    gc.collect()
+    mx = sys.modules.get("mlx.core")
+    clear = getattr(mx, "clear_cache", None) or getattr(getattr(mx, "metal", None), "clear_cache", None)
+    if clear:
+        try:
+            clear()
+        except Exception:
+            pass
+    logger.info("mlx-whisper unloaded.")
+
+
+def _reset_mlx_keep_alive(keep_alive_seconds: int):
+    if state.mlx_keep_alive_task:
+        state.mlx_keep_alive_task.cancel()
+
+    async def _check():
+        try:
+            await asyncio.sleep(keep_alive_seconds)
+            while state.whisperx_status == "transcribing":
+                await asyncio.sleep(5)
+            logger.info(f"Keep-alive expired for mlx-whisper ({keep_alive_seconds}s idle). Unloading...")
+            _unload_mlx()
+        except asyncio.CancelledError:
+            pass
+
+    state.mlx_keep_alive_task = asyncio.create_task(_check())
 
 
 def _is_oom(e: BaseException) -> bool:
@@ -655,11 +832,7 @@ def _transcribe_on_device(audio, language: Optional[str]):
     """model.transcribe on the worker thread of the device the model is on (directly when already there)."""
     model, device = state.whisperx_model, state.whisperx_device or "cpu"
 
-    def go():
-        return model.transcribe(audio, batch_size=4, language=language, task="transcribe")
-    if getattr(_thread_device, "device", None) == device:
-        return go()
-    return _device_executor(device).submit(go).result()
+    return _on_device(device, lambda: model.transcribe(audio, batch_size=4, language=language, task="transcribe"))
 
 
 def _finish_first_use() -> None:
@@ -706,14 +879,29 @@ def _whisper_transcribe(audio, language: Optional[str]):
         _finish_first_use()
 
 
+_DIARIZE_LOAD_LOCK = threading.Lock()
+_DEFAULT_DIARIZE_REPO = "pyannote/speaker-diarization-community-1"   # whisperx 3.8's default
+
+
 def _ensure_diarize_loaded():
     """Lazy-load state.diarize_pipeline if not already resident. Shared the same way
-    _ensure_whisperx_loaded() is."""
+    _ensure_whisperx_loaded() is: blocking, one load at a time, shown on loading.BOARD."""
+    if state.diarize_pipeline is not None:
+        return
+    with _DIARIZE_LOAD_LOCK:
+        if state.diarize_pipeline is not None:
+            return
+        repo = DIARIZE_MODEL or _DEFAULT_DIARIZE_REPO
+        cache = None if os.path.isdir(repo) else loading.repo_cache_dir(loading.hub_cache_dir(), repo)
+        with BOARD.tracking("diarize", "Speaker separation (pyannote)", cache_dir=cache,
+                            message=f"Downloading or loading {repo}"):
+            _load_diarize()
+
+
+def _load_diarize():
     import torch
     from whisperx.diarize import DiarizationPipeline
 
-    if state.diarize_pipeline is not None:
-        return
     # same process as WhisperX: on its GPU (torch's current device, set when WhisperX loaded)
     gpu = int(state.whisperx_device.split(":")[1]) if (state.whisperx_device or "").startswith("cuda:") else 0
     rid = preflight_sync("diarize", gpu=gpu)
@@ -741,9 +929,10 @@ async def list_engines():
     from stt_serve.catalog import engine_catalog
     moss_proc = getattr(state, "moss_transcribe_process", None)
     loaded = {name for name, on in (("whisperx", state.whisperx_model is not None),
+                                    ("mlx-whisper", state.mlx_model is not None),
                                     ("moss", moss_proc is not None and moss_proc.poll() is None)) if on}
     return engine_catalog(nemotron_ready=os.path.exists(NEMOTRON_DIARIZE_PYTHON_BIN),
-                          moss_ready=os.path.exists(MOSS_TRANSCRIBE_PYTHON_BIN), loaded=loaded)
+                          moss_ready=os.path.exists(MOSS_TRANSCRIBE_PYTHON_BIN), loaded=loaded, mlx=mlx_state())
 
 
 @router.get("/v1/diarize/backends", summary="List available diarize_backend options and whether each is actually set up")
@@ -805,13 +994,20 @@ async def transcribe_stt(req: STTTranscribeRequest):
     German). `task="transcribe"` is always forced explicitly for the same reason -- never
     left to whatever the pipeline's cached tokenizer defaults to.
     """
-    if req.engine not in ("whisperx", "moss"):
-        raise HTTPException(status_code=400, detail="engine must be 'whisperx' or 'moss'.")
-    if req.engine == "moss":
+    eng = req.engine or default_engine()
+    if eng not in ("whisperx", "moss", "mlx-whisper"):
+        raise HTTPException(status_code=400, detail="engine must be 'whisperx', 'moss' or 'mlx-whisper'.")
+    if eng == "moss":
         return await _transcribe_moss(req)
     if req.hotwords:
         raise HTTPException(status_code=400, detail="hotwords are for engine 'moss' only.")
-    import whisperx
+    mlx = eng == "mlx-whisper"
+    if mlx and not mlx_state():
+        raise HTTPException(status_code=400, detail="engine 'mlx-whisper' runs only on an Apple Silicon Mac with "
+                                                    "mlx-whisper installed (stt-serve's setup.sh there).")
+    ensure_loaded, whisper_transcribe = (_ensure_mlx_loaded, _mlx_transcribe) if mlx else \
+        (_ensure_whisperx_loaded, _whisper_transcribe)
+    reset_keep_alive = _reset_mlx_keep_alive if mlx else _reset_whisperx_keep_alive
     import tempfile
 
     if req.diarize and req.diarize_backend not in ("whisperx", "nemotron"):
@@ -825,14 +1021,16 @@ async def transcribe_stt(req: STTTranscribeRequest):
         )
 
     nemotron_port: Optional[int] = None
-    _ensure_whisperx_loaded()
+    # loading (and downloading) runs off the event loop: the status keeps answering meanwhile and shows `loading`
+    await asyncio.to_thread(ensure_loaded)
+    whisperx = await asyncio.to_thread(importlib.import_module, "whisperx")   # its first import takes seconds
     if req.diarize:
         if req.diarize_backend == "nemotron":
             nemotron_port = await _ensure_worker(_NEMOTRON_CFG)
         else:
-            _ensure_diarize_loaded()
+            await asyncio.to_thread(_ensure_diarize_loaded)
 
-    _reset_whisperx_keep_alive(req.keep_alive or 300)
+    reset_keep_alive(req.keep_alive or 300)
     if req.diarize:
         if req.diarize_backend == "nemotron":
             _reset_nemotron_keep_alive(req.keep_alive or 300)
@@ -878,7 +1076,7 @@ async def transcribe_stt(req: STTTranscribeRequest):
             # task="transcribe" is forced explicitly (not just relying on WhisperX's own
             # "transcribe" default) so a cold-load auto-detect misfire can never silently
             # produce a translation instead of a transcript -- see STTTranscribeRequest.language.
-            result = _whisper_transcribe(audio_data, req.language)
+            result = whisper_transcribe(audio_data, req.language)
             result["duration_s"] = duration_s
             if req.diarize:
                 align_device = state.diarize_device or state.nemotron_diarize_device or "cpu"
@@ -940,7 +1138,7 @@ async def transcribe_stt(req: STTTranscribeRequest):
             release_sync(state.diarize_reservation)
             state.diarize_reservation = None
         state.whisperx_status = "idle"
-        _reset_whisperx_keep_alive(req.keep_alive or 300)   # a retry on another device dropped the model meanwhile
+        reset_keep_alive(req.keep_alive or 300)   # a retry on another device dropped the model meanwhile
 
         duration_s = result.get("duration_s")
         speaker_embeddings = result.get("speaker_embeddings") if req.return_embeddings else None
@@ -1038,12 +1236,13 @@ async def transcribe_stt(req: STTTranscribeRequest):
 @router.post("/v1/unload", summary="Unload the WhisperX STT model (and diarization pipeline, if loaded), freeing VRAM/RAM")
 async def unload_stt():
     nemotron_running = state.nemotron_diarize_process is not None and state.nemotron_diarize_process.poll() is None
-    if state.whisperx_model is None and state.diarize_pipeline is None and not nemotron_running:
+    if state.whisperx_model is None and state.diarize_pipeline is None and state.mlx_model is None and not nemotron_running:
         return {"status": "already unloaded"}
     if state.whisperx_status == "transcribing" or state.diarize_status == "diarizing" \
             or state.nemotron_diarize_status == "diarizing":
         raise HTTPException(status_code=409, detail="STT is currently transcribing; try again shortly.")
     _unload_whisperx()
+    _unload_mlx()
     _unload_diarize()
     if nemotron_running:
         _unload_nemotron_diarize()
@@ -1280,12 +1479,12 @@ async def live_stt_start(req: LiveSTTStartRequest):
             detail="diarize_backend='nemotron' does not support return_embeddings/known_speakers -- "
                    "see STTTranscribeRequest.diarize_backend.",
         )
-    _ensure_whisperx_loaded()
+    await asyncio.to_thread(_ensure_whisperx_loaded)   # off the event loop: the status keeps answering
     if req.diarize:
         if req.diarize_backend == "nemotron":
             await _ensure_worker(_NEMOTRON_CFG)
         else:
-            _ensure_diarize_loaded()
+            await asyncio.to_thread(_ensure_diarize_loaded)
     session = _new_live_session(req)
     _reset_live_keep_alive(session["id"])
     return {"session_id": session["id"], "silence_ms": session["silence_ms"], "keep_alive": session["keep_alive"]}

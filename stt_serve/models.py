@@ -14,9 +14,12 @@ class KnownSpeaker(BaseModel):
 
 
 class STTTranscribeRequest(BaseModel):
-    engine: Literal["whisperx", "moss"] = Field(
-        "whisperx",
-        description="'whisperx' (default: WhisperX + word alignment, diarization via diarize_backend) or 'moss' "
+    engine: Optional[Literal["whisperx", "moss", "mlx-whisper"]] = Field(
+        None,
+        description="Omitted: this machine's default (GET /v1/engines default_engine: 'mlx-whisper' on an Apple "
+                    "Silicon Mac where it is installed, else 'whisperx'). 'mlx-whisper': Whisper on the Mac's GPU "
+                    "through MLX (Apple Silicon only; diarization with pyannote as for whisperx). "
+                    "'whisperx' (WhisperX + word alignment, diarization via diarize_backend) or 'moss' "
                     "(MOSS-Transcribe-Diarize 0.9B: transcription, speakers and timestamps in one pass, up to 90 "
                     "minutes, 50+ languages; speakers always come out as SPEAKER_00.., no word timestamps; return_embeddings/"
                     "known_speakers work with diarize=true and use the same voice-embedding model as 'whisperx', so "

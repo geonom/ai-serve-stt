@@ -257,3 +257,16 @@ def test_status_workers_and_release(ctx, monkeypatch):
     assert c.post("/v1/release", json={}).json()["released"] == []
     assert c.post("/v1/release", json={"worker": "nope"}).status_code == 404
     assert c.post("/v1/release", json={"worker": 5}).status_code == 400
+
+
+def test_the_harmless_torchcodec_warning_is_not_shown():
+    """pyannote.audio warns at import when torchcodec can't find FFmpeg's libraries (the owner's Mac: Homebrew's
+    FFmpeg 8, torchcodec 0.7 wants 4-7). stt-serve never lets pyannote decode a file, so the warning is filtered --
+    only that one."""
+    import warnings
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        engine.quiet_torchcodec_warning()
+        warnings.warn("\ntorchcodec is not installed correctly so built-in audio decoding will fail. ...", UserWarning)
+        warnings.warn("something else", UserWarning)
+    assert [str(w.message) for w in seen] == ["something else"]

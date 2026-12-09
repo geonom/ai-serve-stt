@@ -12,7 +12,7 @@ API docs at `/docs`.
 
 ## Install in ai-serve
 
-From the dashboard (*Compute & models → Plugins → Transcription (STT) → Install*: you see what its setup will do first), from
+From the dashboard (*Apps & Services → Plugins → Transcription (STT) → Install*: you see what its setup will do first), from
 the Playground page that needs it, with the setup offer (`./ai-serve setup --offers stt-whisper`), or at the terminal:
 
 ```bash
